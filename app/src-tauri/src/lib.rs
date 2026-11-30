@@ -1212,6 +1212,19 @@ fn open_argus_window(app: &AppHandle, shared: &Shared, id: Option<&str>, session
             }
             tauri::webview::NewWindowResponse::Deny
         })
+        // A link of ours clicked in Argus (Sync → "Open in argus-bridge") is taken in here, as from the system:
+        // inside its own window the webview dropped it and the click did nothing (2026-11-30).
+        .on_navigation({
+            let app = app.clone();
+            move |url| {
+                if pair::is_our_link(url.as_str()) {
+                    let shared = app.state::<Arc<Shared>>().inner().clone();
+                    take_links(&app, &shared, vec![url.to_string()]);
+                    return false;
+                }
+                true
+            }
+        })
         .title(&title)
         .inner_size(1360.0, 880.0)
         .min_inner_size(420.0, 420.0)
