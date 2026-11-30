@@ -144,17 +144,22 @@ impl Setup {
         format!("computer-key:{}", self.url.trim_end_matches('/'))
     }
 
-    /// The computer's key: from the keychain when it is kept there (macOS may ask once after an update).
+    /// The computer's key: from where it is kept (`kept`): the system's keychain, or argus-bridge's sealed file.
     pub fn secret(&self) -> Result<String, String> {
-        self.secret_in(&crate::logins::Keychain)
+        let dir = crate::pair::config_dir();
+        match self.kept.as_str() {
+            "file" => self.secret_in(&crate::logins::Sealed::new(&dir)),
+            _ => self.secret_in(&crate::logins::Keychain),
+        }
     }
 
     pub fn secret_in(&self, store: &dyn crate::logins::Store) -> Result<String, String> {
         if !self.key.is_empty() {
             return Ok(self.key.clone());
         }
-        if self.kept == "keychain" {
-            return store.get(&self.key_name()).map_err(|e| format!("this computer's key is not in the keychain ({e}): connect it again with a new link"));
+        if self.kept == "keychain" || self.kept == "file" {
+            let place = if self.kept == "file" { "argus-bridge's sealed file" } else { "the keychain" };
+            return store.get(&self.key_name()).map_err(|e| format!("this computer's key is not in {place} ({e}): connect it again with a new link"));
         }
         Err("this computer has no key: connect it again with a new link".into())
     }
@@ -183,6 +188,9 @@ impl Setup {
     }
 }
 
+/// Where a computer's key is kept: argus-bridge's sealed file on a Mac, the system's keychain elsewhere (`Links::save`).
+pub const KEEP: &str = if cfg!(target_os = "macos") { "file" } else { "keychain" };
+
 /// Every Argus this computer is connected to ("I must be able to manage several Argus", 2026-11-19): two VMs,
 /// each its own server, each with its own switches. Kept in `computers.json` (readable by you only), with the
 /// one browser they all borrow and how it starts. The single `computer.json` of 0.1.29 and before is taken
@@ -205,7 +213,7 @@ impl Links {
         let browser = std::mem::take(&mut one.browser);
         let links = Links { links: vec![one], browser }.numbered();
         // Written as it was (no keychain here: this runs at every drawing of the window); the key moves into the
-        // keychain at the app's next start of its connections (`keys_in_file`).
+        // keychain (the sealed file on a Mac) at the app's next start of its connections (`keys_to_move`).
         if links.write(dir).is_ok() {
             let _ = Setup::forget(dir);
         }
@@ -226,26 +234,55 @@ impl Links {
         (1..).map(|n: u32| n.to_string()).find(|id| !self.links.iter().any(|l| &l.id == id)).unwrap_or_default()
     }
 
-    /// Kept: every key moved into the system's keychain first ("security first", 2026-11-23) — the file then holds
-    /// no secret at all. A system without a keychain (a Linux with no Secret Service) keeps it in the file, 0600.
+    /// Kept: every key moved out of computers.json first ("security first", 2026-11-23) — that file then holds no
+    /// secret at all. Into the system's keychain; on a Mac into argus-bridge's sealed file (the logins' own,
+    /// logins::Sealed), because the Keychain asks for the password again after every update of an app not signed by
+    /// an Apple Developer ID, and then at every connection until "Always" is pressed ("it asks me for the password
+    /// every time", 2026-11-30) — the same choice as the logins' (`logins::keep_of`). A system without a keychain
+    /// (a Linux with no Secret Service) keeps it in computers.json, 0600.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        self.save_in(dir, &crate::logins::Keychain)
+        if KEEP == "file" {
+            self.save_in(dir, &crate::logins::Sealed::new(dir), KEEP)
+        } else {
+            self.save_in(dir, &crate::logins::Keychain, KEEP)
+        }
     }
 
-    pub fn save_in(&self, dir: &Path, store: &dyn crate::logins::Store) -> io::Result<()> {
+    pub fn save_in(&self, dir: &Path, store: &dyn crate::logins::Store, kept: &str) -> io::Result<()> {
         let mut out = self.clone();
         for l in &mut out.links {
             if !l.key.is_empty() && store.set(&l.key_name(), &l.key).is_ok() {
                 l.key.clear();
-                l.kept = "keychain".into();
+                l.kept = kept.into();
             }
         }
         out.write(dir)
     }
 
-    /// Whether a key still lies in the file (from before, or no keychain then): moved at the next save.
-    pub fn keys_in_file(&self) -> bool {
-        self.links.iter().any(|l| !l.key.is_empty())
+    /// Whether a key still lies in computers.json (from before, or no keychain then), or in the keychain on a Mac,
+    /// where it now belongs in the sealed file: moved at the start of the connections.
+    pub fn keys_to_move(&self) -> bool {
+        self.links.iter().any(|l| !l.key.is_empty() || (l.kept == "keychain" && KEEP == "file"))
+    }
+
+    /// The keys a Mac kept in the Keychain (0.1.32 to 0.1.35), into the sealed file: the Keychain asks one last time.
+    /// A key that cannot be read stays where it is, and is read from there.
+    pub fn move_out_of_keychain(&mut self, dir: &Path) -> io::Result<()> {
+        self.move_between(dir, &crate::logins::Keychain, &crate::logins::Sealed::new(dir))
+    }
+
+    pub fn move_between(&mut self, dir: &Path, from: &dyn crate::logins::Store, to: &dyn crate::logins::Store) -> io::Result<()> {
+        let mut moved = false;
+        for l in self.links.iter_mut().filter(|l| l.kept == "keychain" && l.key.is_empty()) {
+            if let Ok(key) = from.get(&l.key_name()) {
+                if to.set(&l.key_name(), &key).is_ok() {
+                    let _ = from.delete(&l.key_name());
+                    l.kept = "file".into();
+                    moved = true;
+                }
+            }
+        }
+        if moved { self.write(dir) } else { Ok(()) }
     }
 
     fn write(&self, dir: &Path) -> io::Result<()> {
@@ -291,8 +328,12 @@ impl Links {
 
     pub fn remove_in(&mut self, id: &str, store: &dyn crate::logins::Store) -> bool {
         let before = self.links.len();
-        for l in self.links.iter().filter(|l| l.id == id && l.kept == "keychain") {
-            let _ = store.delete(&l.key_name());
+        for l in self.links.iter().filter(|l| l.id == id) {
+            match l.kept.as_str() {
+                "keychain" => { let _ = store.delete(&l.key_name()); }
+                "file" => { let _ = crate::logins::Store::delete(&crate::logins::Sealed::new(&crate::pair::config_dir()), &l.key_name()); }
+                _ => {}
+            }
         }
         self.links.retain(|l| l.id != id);
         self.links.len() != before
@@ -1399,17 +1440,44 @@ mod tests {
         let mut one = link("https://vm-one.example:8090");
         one.key = "ac_very_secret".into();
         let id = links.add(one);
-        links.save_in(dir.path(), &chain).unwrap();
+        links.save_in(dir.path(), &chain, "keychain").unwrap();
         let file = fs::read_to_string(dir.path().join("computers.json")).unwrap();
         assert!(!file.contains("ac_very_secret"), "no secret in the file: {file}");
         let back = Links::load(dir.path());
         let kept = back.get(&id).unwrap();
         assert_eq!(kept.kept, "keychain");
-        assert!(!back.keys_in_file());
+        assert!(!back.links.iter().any(|l| !l.key.is_empty()));
         assert_eq!(kept.secret_in(&chain).unwrap(), "ac_very_secret");
         let mut back = back;
         assert!(back.remove_in(&id, &chain));
         assert!(crate::logins::Store::get(&chain, "computer-key:https://vm-one.example:8090").is_err(), "taken out of the keychain too");
+    }
+
+    #[test]
+    fn a_key_in_the_keychain_moves_to_the_sealed_file_once() {
+        // On a Mac the Keychain asked at every connection ("it asks me for the password every time", 2026-11-30).
+        let dir = tempfile::tempdir().unwrap();
+        let chain = crate::logins::Memory::default();
+        let sealed = crate::logins::Sealed::new(dir.path());
+        let mut links = Links::default();
+        let mut one = link("https://vm-one.example:8090");
+        one.key = "ac_very_secret".into();
+        let id = links.add(one);
+        links.save_in(dir.path(), &chain, "keychain").unwrap();
+        let mut back = Links::load(dir.path());
+        back.move_between(dir.path(), &chain, &sealed).unwrap();
+        let again = Links::load(dir.path());
+        let kept = again.get(&id).unwrap();
+        assert_eq!(kept.kept, "file");
+        assert_eq!(kept.secret_in(&sealed).unwrap(), "ac_very_secret");
+        assert!(crate::logins::Store::get(&chain, "computer-key:https://vm-one.example:8090").is_err(), "out of the keychain");
+        assert!(!fs::read_to_string(dir.path().join("computers.json")).unwrap().contains("ac_very_secret"));
+        assert!(!fs::read_to_string(dir.path().join("logins.sealed")).unwrap().contains("ac_very_secret"), "sealed, not plain");
+        // Nothing left to move: the keychain is never asked again.
+        let mut twice = Links::load(dir.path());
+        let empty = crate::logins::Memory::default();
+        twice.move_between(dir.path(), &empty, &sealed).unwrap();
+        assert_eq!(Links::load(dir.path()).get(&id).unwrap().kept, "file");
     }
 
     #[test]
@@ -1423,7 +1491,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut links = Links::default();
         let id = links.add(link("https://vm-one.example:8090"));
-        links.save_in(dir.path(), &Broken).unwrap();
+        links.save_in(dir.path(), &Broken, "keychain").unwrap();
         let back = Links::load(dir.path());
         assert_eq!(back.get(&id).unwrap().secret_in(&Broken).unwrap(), "ac_k");
     }

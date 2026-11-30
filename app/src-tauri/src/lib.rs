@@ -675,10 +675,15 @@ fn start_machines(app: &AppHandle, shared: &Arc<Shared>, renew: bool) {
             stop.store(true, Ordering::Relaxed);
         }
     }
-    let links = argus_sync_core::computer::Links::load(&shared.dir);
-    // A key still in the file (linked before 0.1.32, or by the command line): into the keychain now.
-    if links.keys_in_file() {
+    let mut links = argus_sync_core::computer::Links::load(&shared.dir);
+    // A key still in computers.json (linked before 0.1.32, or by the command line): out of it now. On a Mac, one in
+    // the Keychain (0.1.32 to 0.1.35) into the sealed file: the Keychain asks one last time, then never again.
+    if links.keys_to_move() {
         let _ = links.save(&shared.dir);
+        links = argus_sync_core::computer::Links::load(&shared.dir);
+        if argus_sync_core::computer::KEEP == "file" {
+            let _ = links.move_out_of_keychain(&shared.dir);
+        }
     }
     lent_browser(shared, &links, renew);
     for link in &links.links {

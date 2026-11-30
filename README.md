@@ -54,9 +54,11 @@ key of its own (`<computer> (argus-bridge)`, listed in Argus's devices), with th
 written on this computer, each new one revokes the last, and forgetting the computer in Argus (or switching it
 off there, in Settings → Computers) revokes it. An older Argus, or the switch off: the window asks for the token.
 Only the computer itself gets it: Argus gives it to a request from the address of the computer's own live
-connection, and says so when that connection is taken over from somewhere else. The computer's key is kept in the
-system's keychain (macOS Keychain, Windows Credential Manager, the Secret Service on Linux), `computers.json` holding
-no secret; macOS may ask once after an update — *Always Allow*. A system with no keychain keeps it in the file (0600).
+connection, and says so when that connection is taken over from somewhere else. The computer's key is never in
+`computers.json`: on a Mac it is in argus-bridge's own sealed file, the logins' one (the Keychain asked for the
+password after every update, and at every connection until *Always* was pressed; 0.1.36 moves a key kept there by
+0.1.32–0.1.35 out of it, the Keychain asking one last time); elsewhere in the system's keychain (Windows Credential
+Manager, the Secret Service on Linux). A system with no keychain keeps it in the file (0600).
 
 - A question for you (*Do it / No*) arrives as a notification of the system, answered on it (macOS).
 - Every bell says which Argus it rang on; on macOS a click on it opens that Argus on the session that rang.
